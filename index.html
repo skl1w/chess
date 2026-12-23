@@ -1,0 +1,137 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Шахматы с другом</title>
+<style>
+:root{--bg:#e9eef0;--ink:#17303a;--light:#f3efe0;--dark:#4f7a6a;--mark:#e8b93c;color-scheme:light dark}
+@media(prefers-color-scheme:dark){:root{--bg:#12242b;--ink:#e9eef0}}
+body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:16px system-ui,sans-serif}
+main{max-width:480px;margin:auto}
+h1{font:600 26px Georgia,serif;margin:0 0 8px}
+#board{display:grid;grid-template-columns:repeat(8,1fr);aspect-ratio:1;border:4px solid var(--ink)}
+.sq{border:0;padding:0;min-width:0;aspect-ratio:1;font-size:min(10vw,48px);line-height:1;font-family:"Segoe UI Symbol",serif;cursor:pointer}
+.l{background:var(--light)}.d{background:var(--dark)}
+.w{color:#fff;text-shadow:0 0 2px #000,0 0 2px #000}.b{color:#000}
+.sel{box-shadow:inset 0 0 0 4px var(--mark)}
+.can{background-image:radial-gradient(var(--mark) 22%,transparent 24%)}
+.btn{font:inherit;padding:10px 16px;margin:8px 8px 0 0;cursor:pointer}
+</style>
+</head>
+<body>
+<main>
+<h1>Шахматы с другом</h1>
+<p id="status">Подключение…</p>
+<div id="board"></div>
+<button class="btn" id="copy" hidden>Скопировать ссылку</button>
+<button class="btn" id="again" hidden>Новая партия</button>
+</main>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/chess.js/0.10.3/chess.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/peerjs/1.5.4/peerjs.min.js"></script>
+<script>
+const $ = id => document.getElementById(id);
+const game = new Chess();
+const mine = localStorage.getItem('chessRoom');
+let room = location.hash.slice(1);
+const host = !room || room === mine;
+if (host) {
+  room = room || mine || 'chess-' + Math.random().toString(36).slice(2, 10);
+  if (room === mine) { const saved = localStorage.getItem('chessGame'); if (saved) game.load_pgn(saved); }
+  localStorage.setItem('chessRoom', room);
+  history.replaceState(null, '', '#' + room);
+}
+const me = host ? 'w' : 'b';
+let conn = null, selected = null, note = 'Подключение…';
+const icons = {p:'♟\uFE0E', n:'♞', b:'♝', r:'♜', q:'♛', k:'♚'};
+
+function draw() {
+  const board = $('board');
+  board.innerHTML = '';
+  const targets = selected ? game.moves({square: selected, verbose: true}).map(m => m.to) : [];
+  for (let i = 0; i < 64; i++) {
+    const n = me === 'w' ? i : 63 - i;
+    const name = 'abcdefgh'[n % 8] + (8 - Math.floor(n / 8));
+    const piece = game.get(name);
+    const el = document.createElement('button');
+    el.className = 'sq ' + ((Math.floor(n / 8) + n % 8) % 2 ? 'd' : 'l')
+      + (piece ? ' ' + piece.color : '') + (name === selected ? ' sel' : '')
+      + (targets.includes(name) ? ' can' : '');
+    el.textContent = piece ? icons[piece.type] : '';
+    el.setAttribute('aria-label', name);
+    el.onclick = () => click(name, targets);
+    board.appendChild(el);
+  }
+  let text = game.turn() === me ? 'Ваш ход' : 'Ход соперника';
+  if (game.in_check()) text += ', шах';
+  if (game.in_checkmate()) text = game.turn() === me ? 'Мат. Вы проиграли' : 'Мат. Вы выиграли!';
+  else if (game.game_over()) text = 'Ничья';
+  $('status').textContent = conn && conn.open ? text + ' (вы играете ' + (host ? 'белыми)' : 'чёрными)') : note;
+  $('copy').hidden = !host;
+  $('again').hidden = !(host && game.game_over());
+}
+
+function click(name, targets) {
+  if (!conn || !conn.open || game.turn() !== me || game.game_over()) return;
+  if (selected && targets.includes(name)) {
+    const move = {from: selected, to: name, promotion: 'q'};
+    selected = null;
+    if (host) { game.move(move); sync(); } else conn.send(move);
+  } else {
+    const piece = game.get(name);
+    selected = piece && piece.color === me ? name : null;
+  }
+  draw();
+}
+
+function sync() {
+  localStorage.setItem('chessGame', game.pgn());
+  if (conn && conn.open) conn.send({pgn: game.pgn()});
+  draw();
+}
+
+function wire(c) {
+  conn = c;
+  c.on('open', () => host ? sync() : draw());
+  c.on('data', data => {
+    if (host) {
+      if (game.turn() === 'b' && game.move(data)) sync();
+    } else {
+      game.reset();
+      if (data.pgn) game.load_pgn(data.pgn);
+      selected = null;
+      draw();
+    }
+  });
+  c.on('close', () => {
+    note = host ? 'Друг отключился. Пусть снова откроет ссылку' : 'Связь потеряна. Обновите страницу';
+    draw();
+  });
+}
+
+const peer = host ? new Peer(room) : new Peer();
+peer.on('open', () => {
+  if (host) note = 'Отправьте другу ссылку и не закрывайте эту страницу';
+  else wire(peer.connect(room, {reliable: true}));
+  draw();
+});
+peer.on('connection', c => {
+  if (!host) return c.close();
+  if (conn && conn.open) c.on('open', () => c.close());
+  else wire(c);
+});
+peer.on('error', e => {
+  note = e.type === 'peer-unavailable' ? 'Партия не найдена: у создателя должна быть открыта страница'
+    : 'Ошибка связи (' + e.type + '). Обновите страницу';
+  draw();
+});
+
+$('copy').onclick = () => navigator.clipboard.writeText(location.href)
+  .then(() => $('copy').textContent = 'Ссылка скопирована')
+  .catch(() => prompt('Скопируйте ссылку:', location.href));
+$('again').onclick = () => { game.reset(); selected = null; sync(); };
+addEventListener('hashchange', () => location.reload());
+draw();
+</script>
+</body>
+</html>
